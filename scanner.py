@@ -1,4 +1,4 @@
-"""台股收盤掃描：排除注意股/處置股/短線暴漲，算出隔日突破條件單。"""
+"""台股波段掃描（持有 1-10 個交易日）：均線多頭 + 放量突破。"""
 import math
 import re
 from datetime import date, datetime, timedelta, timezone
@@ -12,10 +12,11 @@ UA = {"User-Agent": "Mozilla/5.0"}
 # 可調整的條件
 BUDGET = 200_000             # 每筆最多投入
 MAX_LOSS = 2_000             # 每筆最大虧損（含費稅）
-COST_RATE = 0.001425 * 2 + 0.0015   # 手續費(無折扣) + 當沖稅
-MIN_STOP = 0.007             # 停損距離至少 0.7%，太窄容易被洗掉
+FEE, TAX = 0.001425, 0.003   # 手續費(無折扣)、波段證交稅
+MIN_STOP, MAX_STOP = 0.03, 0.08   # 停損距離 3%~8%
 MAX_5D_GAIN = 15.0           # 5 日漲幅超過就排除
-MIN_VALUE = 300_000_000
+MIN_VALUE = 300_000_000      # 成交值至少 3 億
+MIN_VOL_RATIO = 1.3          # 當日量 / 前20日均量
 
 
 def get(url):
@@ -92,13 +93,19 @@ def flagged(day):
 
 
 def history(code, market, day):
-    """資料日之前的日K (收盤, 最高)。"""
+    """到資料日為止的日K (最高, 最低, 收盤, 成交量)。"""
     suffix = "TW" if market == "上市" else "TWO"
     res = get(f"https://query1.finance.yahoo.com/v8/finance/chart/{code}.{suffix}"
-              "?range=3mo&interval=1d")["chart"]["result"][0]
+              "?range=6mo&interval=1d")["chart"]["result"][0]
     q = res["indicators"]["quote"][0]
-    return [(c, h) for t, c, h in zip(res["timestamp"], q["close"], q["high"])
-            if c and h and datetime.fromtimestamp(t, TW).date() < day]
+    bars = {}
+    for t, h, l, c, v in zip(res["timestamp"], q["high"], q["low"], q["close"], q["volume"]):
+        d = datetime.fromtimestamp(t, TW).date()
+        if h and l and c and v and d <= day:
+            bars[d] = (h, l, c, v)
+    if day not in bars:
+        raise ValueError("歷史資料未更新")
+    return [bars[d] for d in sorted(bars)]
 
 
 def tick(p):
@@ -109,20 +116,26 @@ def tick(p):
 
 
 def up(p):
-    """無條件進位到合法價位。"""
     t = tick(p)
     return round(math.ceil(p / t - 1e-6) * t, 2)
 
 
-def plan(s):
-    entry = up(s["high"] + tick(s["high"]) / 2)      # 突破昨高一檔
-    t = tick(entry - 0.001)
-    stop = round(entry - math.ceil(entry * MIN_STOP / t - 1e-6) * t, 2)
+def down(p):
+    t = tick(p - 0.001)
+    return round(math.floor(p / t + 1e-6) * t, 2)
+
+
+def plan(s, bars):
+    entry = up(s["high"] + tick(s["high"]) / 2)          # 突破資料日高點
+    low5 = min(b[1] for b in bars[-5:])
+    stop = down(min(max(low5 - tick(low5), entry * (1 - MAX_STOP)), entry * (1 - MIN_STOP)))
     risk = entry - stop
-    per_lot = risk * 1000 + entry * 1000 * COST_RATE
-    lots = min(int(BUDGET // (entry * 1000)), int(MAX_LOSS // per_lot))
-    return dict(entry=entry, stop=stop, lots=lots, loss=lots * per_lot,
-                t1=up(entry + 2 * risk), t2=up(entry + 4 * risk), limit=up(entry * 1.01))
+    per_share = risk + entry * FEE + stop * (FEE + TAX)
+    shares = min(int(BUDGET // entry), int((MAX_LOSS - 40) // per_share))  # 預留低消
+    if shares >= 1000:
+        shares = shares // 1000 * 1000
+    return dict(entry=entry, stop=stop, shares=shares, loss=shares * per_share,
+                t1=up(entry + 2 * risk), t2=up(entry + 3 * risk), limit=down(entry * 1.02))
 
 
 def candidates(rows):
@@ -131,69 +144,6 @@ def candidates(rows):
         if prev <= 0 or s["high"] <= s["low"]:
             continue
         s["pct"] = s["change"] / prev * 100
-        if (10 <= s["close"] <= 200 and s["value"] >= MIN_VALUE and 2 <= s["pct"] <= 7
-                and (s["high"] - s["low"]) / prev >= 0.03
-                and (s["close"] - s["low"]) / (s["high"] - s["low"]) >= 0.7
-                and s["close"] > s["open"]):
-            yield s
-
-
-def main():
-    rows = quotes()
-    roc = max(r["date"] for r in rows)
-    day = date(int(roc[:-4]) + 1911, int(roc[-4:-2]), int(roc[-2:]))
-    stale = {r["market"] for r in rows if r["date"] != roc}
-    bad = flagged(day)
-    ok, skip = [], []
-    for s in sorted(candidates(rows), key=lambda x: -x["value"]):
-        label = f"{s['code']} {s['name']}"
-        if s["market"] in stale:
-            skip.append(f"{label}：資料不是最新")
-            continue
-        if s["code"] in bad:
-            skip.append(f"{label}：{bad[s['code']]}")
-            continue
-        try:
-            past = history(s["code"], s["market"], day)
-            gain5 = (s["close"] / past[-5][0] - 1) * 100
-            s["high20"] = max([h for _, h in past[-19:]] + [s["high"]])
-        except Exception as e:
-            skip.append(f"{label}：抓不到歷史資料 ({type(e).__name__})")
-            continue
-        s["gain5"], s["plan"] = gain5, plan(s)
-        if gain5 > MAX_5D_GAIN:
-            skip.append(f"{label}：5日已漲 {gain5:.0f}%")
-        elif s["plan"]["lots"] < 1:
-            skip.append(f"{label}：一張的風險超過 {MAX_LOSS} 元")
-        else:
-            ok.append(s)
-
-    today = datetime.now(TW).strftime("%Y-%m-%d")
-    lines = [f"# 台股掃描 {today}", "", f"資料日期：{day}（用於下一個交易日）", ""]
-    if not ok:
-        lines += ["## 沒有符合的股票，空手", ""]
-    for s in ok[:3]:
-        p = s["plan"]
-        gap = s["high20"] - p["entry"]
-        pressure = (f"20日高 {s['high20']:g}" + ("（空間不足，保守看）" if gap < p["t1"] - p["entry"] else "")
-                    if gap > 0 else "已過20日高")
-        lines += [f"## {s['code']} {s['name']}（{s['market']}）",
-                  f"- 昨收 {s['close']:g}（{s['pct']:+.1f}%），昨高 {s['high']:g}，昨低 {s['low']:g}",
-                  f"- 買入：放量突破並站穩，{p['entry']:g}；高於 {p['limit']:g} 不追",
-                  f"- 張數：{p['lots']}",
-                  f"- 停損：{p['stop']:g}（約虧 {p['loss']:.0f} 元，含費稅）",
-                  f"- 目標：{p['t1']:g} ／ {p['t2']:g}",
-                  f"- 壓力：{pressure}", ""]
-    if skip:
-        lines += ["## 排除", ""] + [f"- {x}" for x in skip] + [""]
-    lines += ["9:15 前不買、11:00 後不開新倉、13:00 前平倉、停損一次就收手。",
-              "僅為條件單參考，非買賣建議。下單前在券商 App 確認可現股當沖。"]
-
-    out = Path("reports")
-    out.mkdir(exist_ok=True)
-    (out / f"{today}.md").write_text("\n".join(lines), encoding="utf-8")
-    print("\n".join(lines))
-
-
-if __name__ == "__main__":
-    main()
+        if (10 <= s["close"] <= 200 and s["value"] >= MIN_VALUE and 1 <= s["pct"] <= 7
+                and (s["close"] - s["low"]) / (s["high"] - s["low"]) >= 0.6):
+  
